@@ -31,6 +31,7 @@ import {
 } from './src/utils/phoneAccess.js';
 import { makeSelfSignedCert, certStillGood } from './src/utils/selfSignedCert.js';
 import { pairPageHtml, pairPageCsp } from './src/utils/pairPage.js';
+import { createPgStore } from './src/utils/pgStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Load optional .env file for local/cloud configuration without overriding
@@ -289,6 +290,16 @@ try {
   process.exit(1);
 }
 
+const pgStore = createPgStore({ appHome: APP_HOME, makeDir });
+if (pgStore.enabled) {
+  try {
+    await pgStore.init();
+  } catch (err) {
+    console.error(`\n  Free GST Billing cannot connect to PostgreSQL: ${err.message}\n`);
+    process.exit(1);
+  }
+}
+
 // Helper: safe filename from ID (replace slashes, etc.)
 function safeFileName(id) {
   return String(id).replace(/[/\\:*?"<>|]/g, '_');
@@ -430,7 +441,9 @@ function readJSON(filePath, fallback = null) {
 // atomically via temp+rename so a crash mid-write can't leave a
 // truncated meta.json that resets the invoice counter.
 function writeJSON(filePath, data) {
-  writeFileAtomic(filePath, JSON.stringify(data, null, 2));
+  const serialized = JSON.stringify(data, null, 2);
+  writeFileAtomic(filePath, serialized);
+  pgStore.syncText(filePath, serialized);
   // Invalidate cache for the parent directory
   const parentDir = path.basename(path.dirname(filePath));
   if (DIRS.includes(parentDir)) invalidateCache(parentDir);
@@ -439,6 +452,7 @@ function writeJSON(filePath, data) {
 // Helper: delete file (with cache invalidation)
 function deleteFile(filePath) {
   if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  pgStore.deleteFile(filePath);
   const parentDir = path.basename(path.dirname(filePath));
   if (DIRS.includes(parentDir)) invalidateCache(parentDir);
 }
@@ -487,7 +501,9 @@ const readHistoryTail = (file) => {
 const writeHistory = (entry) => {
   try {
     makeDir(HISTORY_DIR);
-    fs.appendFileSync(path.join(HISTORY_DIR, `${entry.at.slice(0, 7)}.jsonl`), JSON.stringify(entry) + '\n');
+    const histFile = path.join(HISTORY_DIR, `${entry.at.slice(0, 7)}.jsonl`);
+    fs.appendFileSync(histFile, JSON.stringify(entry) + '\n');
+    pgStore.syncFile(histFile);
   } catch (err) { console.warn('[history] could not write:', err.message); }
 };
 app.use((req, res, next) => {
@@ -644,17 +660,20 @@ app.delete('/api/bills/:id', (req, res) => {
   }
   if (req.query.permanent === '1') {
     try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    pgStore.deleteFile(filePath);
     invalidateCache('bills');
     return res.json({ success: true, permanent: true });
   }
   try {
     const trashDir = path.join(DATA_DIR, 'trash');
     if (!fs.existsSync(trashDir)) makeDir(trashDir);
-    fs.renameSync(filePath, path.join(trashDir, fname));
+    const trashFile = path.join(trashDir, fname);
+    fs.renameSync(filePath, trashFile);
+    pgStore.moveFile(filePath, trashFile);
     // ERR-084: a move keeps the file's old date, and the Trash is emptied by
     // date (30 days, purgeOldTrash) - an invoice last changed 40 days ago was
     // gone at the next start. Its time in the Trash starts now.
-    try { const now = new Date(); fs.utimesSync(path.join(trashDir, fname), now, now); } catch { /* the date only */ }
+    try { const now = new Date(); fs.utimesSync(trashFile, now, now); } catch { /* the date only */ }
     // The list must not serve the moved bill from cache for 5 more seconds.
     invalidateCache('bills');
     res.json({ success: true, trashed: true });
@@ -1822,11 +1841,13 @@ app.post('/api/save-pdf', express.raw({ type: 'application/pdf', limit: '20mb' }
 
     if (!fs.existsSync(folderPath)) makeDir(folderPath);
     fs.writeFileSync(filePath, req.body);
+    pgStore.syncBinary(filePath, req.body);
     // v1.10.79 (#94) - a PDF saved now replaces any original kept for Undo of
     // a CANCELLED stamp, so an old copy can never come back over a new one.
     const keptOriginal = path.join(DATA_DIR, 'cancelled-pdf-originals', path.relative(INVOICES_DIR, filePath));
     if (isPathInside(keptOriginal, path.join(DATA_DIR, 'cancelled-pdf-originals')) && fs.existsSync(keptOriginal)) {
       try { fs.unlinkSync(keptOriginal); } catch { /* leave it */ }
+      pgStore.deleteFile(keptOriginal);
     }
     // Don't leak absolute FS path — client only needs to know it saved
     // and where (relative). Absolute path revealed OS username +
@@ -1924,12 +1945,16 @@ app.post('/api/saved-pdf/cancel-mark', express.json(), async (req, res) => {
       try {
         if (cancelled) {
           // Always stamp from the original, so cancelling twice never stamps twice.
-          if (!fs.existsSync(original)) { ensureDir(path.dirname(original)); fs.copyFileSync(file, original); }
-          fs.writeFileSync(file, await stampCancelled(fs.readFileSync(original)));
+          if (!fs.existsSync(original)) { ensureDir(path.dirname(original)); fs.copyFileSync(file, original); pgStore.syncFile(original); }
+          const stamped = await stampCancelled(fs.readFileSync(original));
+          fs.writeFileSync(file, stamped);
+          pgStore.syncBinary(file, stamped);
           updated++;
         } else if (fs.existsSync(original)) {
           fs.copyFileSync(original, file);
           fs.unlinkSync(original);
+          pgStore.syncFile(file);
+          pgStore.deleteFile(original);
           updated++;
         }
       } catch (err) {
@@ -1984,6 +2009,7 @@ app.post('/api/trash-pdf', express.json(), (req, res) => {
             fs.copyFileSync(filePath, trashFile);
             fs.unlinkSync(filePath);
           }
+          pgStore.moveFile(filePath, trashFile);
           found = true;
           break;
         }
@@ -2003,6 +2029,7 @@ app.post('/api/trash-pdf', express.json(), (req, res) => {
             fs.copyFileSync(flatPath, trashFile);
             fs.unlinkSync(flatPath);
           }
+          pgStore.moveFile(flatPath, trashFile);
           found = true;
         }
       }
@@ -2699,6 +2726,7 @@ app.post('/api/backups/:date/restore', (req, res) => {
       writeJSON(META_PATH, restoredMeta);
     }
     writeHistory({ at: new Date().toISOString(), kind: 'books', action: 'backup-restored', id: '', number: '', date: String(date).slice(0, 10), from: req.socket.encrypted ? 'phone' : 'pc' });
+    pgStore.syncDataSnapshot();
     for (const dir of DIRS) invalidateCache(dir);
 
     // Success. The pre-restore snapshot is KEPT: it is the only copy of the
@@ -2812,6 +2840,7 @@ app.post('/api/trash/:id/restore', (req, res) => {
     // A new bill may have taken this number since: never replace it.
     if (fs.existsSync(billsPath)) return res.status(409).json({ error: 'An invoice with this number exists again. Rename or delete it first.' });
     fs.renameSync(trashPath, billsPath);
+    pgStore.moveFile(trashPath, billsPath);
     invalidateCache('bills');
     res.json({ success: true });
   } catch (err) { errRes(res, 500, 'server-error', err); }
@@ -2822,6 +2851,7 @@ app.delete('/api/trash/:id', (req, res) => {
     const fname = safeFileName(req.params.id) + '.json';
     const trashPath = path.join(BILL_TRASH_DIR, fname);
     if (fs.existsSync(trashPath)) fs.unlinkSync(trashPath);
+    pgStore.deleteFile(trashPath);
     res.json({ success: true });
   } catch (err) { errRes(res, 500, 'server-error', err); }
 });
@@ -2835,7 +2865,7 @@ function purgeOldTrash() {
       const p = path.join(BILL_TRASH_DIR, name);
       const stat = fs.statSync(p);
       if (now - stat.mtime.getTime() > thirtyDays) {
-        try { fs.unlinkSync(p); } catch { /* ignore */ }
+        try { fs.unlinkSync(p); pgStore.deleteFile(p); } catch { /* ignore */ }
       }
     }
   } catch { /* ignore */ }
@@ -2868,6 +2898,8 @@ app.get('/api/health', (req, res) => {
     version: process.env.npm_package_version || 'unknown',
     uptimeSec: Math.round(process.uptime()),
     pid: process.pid,
+    storage: pgStore.enabled ? 'postgres' : 'disk',
+    db: pgStore.status(),
     hasRecentErrors: !!errorsTail.trim(),
     errorsTail,
   });
@@ -3063,16 +3095,20 @@ function startServer(port) {
 function gracefulShutdown(signal) {
   console.log(`\n  Received ${signal}, closing connections...`);
   stopPhoneListener();
-  if (!activeServer) { process.exit(0); return; }
+  const finish = async (code = 0) => {
+    try { await pgStore.close(); } catch { /* ignore */ }
+    process.exit(code);
+  };
+  if (!activeServer) { finish(0); return; }
   const force = setTimeout(() => {
-    console.warn('  Force-exiting after 3s grace period');
+    console.warn('  Force-exiting after 5s grace period');
     process.exit(1);
-  }, 3000);
+  }, 5000);
   force.unref();
   activeServer.close(() => {
     clearTimeout(force);
     console.log('  Server closed cleanly.');
-    process.exit(0);
+    finish(0);
   });
 }
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
