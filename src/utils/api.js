@@ -8,7 +8,7 @@ const apiKey = String(import.meta.env?.VITE_API_KEY || '').trim();
 export const API_BASE = rawBase ? `${rawBase}/api` : '/api';
 
 export function apiUrl(path) {
-  if (!rawBase) return path;
+  if (!rawBase || /^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${rawBase}${normalized}`;
 }
