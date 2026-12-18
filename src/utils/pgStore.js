@@ -11,11 +11,17 @@ function isPathInside(resolved, root) {
 }
 
 function shouldUseSsl(connectionString) {
-  if (String(process.env.PGSSLMODE || '').toLowerCase() === 'disable') return false;
+  const mode = String(process.env.PGSSLMODE || '').toLowerCase();
+  if (mode === 'disable') return false;
+  if (mode === 'require' || mode === 'verify-full' || mode === 'verify-ca') return { rejectUnauthorized: false };
   try {
     const parsed = new URL(connectionString);
-    if (parsed.searchParams.get('sslmode') === 'disable') return false;
-    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return false;
+    const urlMode = String(parsed.searchParams.get('sslmode') || '').toLowerCase();
+    if (urlMode === 'disable') return false;
+    if (urlMode === 'require' || urlMode === 'verify-full' || urlMode === 'verify-ca') return { rejectUnauthorized: false };
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || !parsed.hostname.includes('.')) {
+      return false;
+    }
   } catch { /* fallback to SSL for cloud URLs */ }
   return { rejectUnauthorized: false };
 }
@@ -201,21 +207,7 @@ export function createPgStore({ appHome, makeDir, ignoredDataNames = new Set(['b
     });
   };
 
-  const init = async () => {
-    const { default: pg } = await import('pg');
-    const { Pool } = pg;
-    pool = new Pool({
-      connectionString,
-      ssl: shouldUseSsl(connectionString),
-      max: 5,
-      idleTimeoutMillis: 30_000,
-    });
-    pool.on('error', (err) => {
-      lastError = err?.message || String(err);
-      console.warn('[pgStore] pool error:', lastError);
-    });
-
-    await pool.query(`
+  const createTableSql = `
       CREATE TABLE IF NOT EXISTS fgsb_store (
         rel_path TEXT PRIMARY KEY,
         is_binary BOOLEAN NOT NULL DEFAULT FALSE,
@@ -223,7 +215,41 @@ export function createPgStore({ appHome, makeDir, ignoredDataNames = new Set(['b
         bin_data BYTEA,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-    `);
+    `;
+
+  const init = async () => {
+    const { default: pg } = await import('pg');
+    const { Pool } = pg;
+    const makePool = (ssl) => {
+      const p = new Pool({
+        connectionString,
+        ssl,
+        max: 5,
+        idleTimeoutMillis: 30_000,
+      });
+      p.on('error', (err) => {
+        lastError = err?.message || String(err);
+        console.warn('[pgStore] pool error:', lastError);
+      });
+      return p;
+    };
+
+    const initialSsl = shouldUseSsl(connectionString);
+    pool = makePool(initialSsl);
+    try {
+      await pool.query(createTableSql);
+    } catch (err) {
+      const msg = String(err?.message || '');
+      const retrySsl = initialSsl && /does not support ssl/i.test(msg)
+        ? false
+        : !initialSsl && /ssl|no pg_hba\.conf entry/i.test(msg)
+          ? { rejectUnauthorized: false }
+          : null;
+      if (retrySsl === null) throw err;
+      await pool.end().catch(() => {});
+      pool = makePool(retrySsl);
+      await pool.query(createTableSql);
+    }
 
     const { rows } = await pool.query('SELECT rel_path, is_binary, data_text, bin_data FROM fgsb_store');
     if (rows.length > 0) {
